@@ -29,6 +29,8 @@ from .sandbox import SandboxResult, _truncate
 from services.snapshot_manager import SandboxSnapshotManager
 from services.checkpoint_manager import WorkspaceCheckpointManager
 from services.sandbox_layered_overlay import SandboxLayeredOverlayManager, OverlaySession
+from .archive_safety import extract_repository_tarball
+from .execution_policy import choose_execution_mode
 
 logger = structlog.get_logger(__name__)
 DOCKER_IMAGE = "python:3.12-slim"
@@ -178,11 +180,11 @@ class LocalSandboxExecutor:
 
         if repo_tarball and len(repo_tarball) > 10:
             try:
-                with tarfile.open(fileobj=io.BytesIO(repo_tarball), mode="r:*") as tf:
-                    tf.extractall(path=workdir)
+                extract_repository_tarball(repo_tarball, workdir)
             except Exception as e:
-                logger.warning("tarball_extract_failed", error=str(e))
-                self._seed_demo_dir(workdir)
+                self._workdirs.pop(sandbox_id, None)
+                shutil.rmtree(workdir, ignore_errors=True)
+                raise ValueError(f"Repository snapshot rejected: {e}") from e
         else:
             self._seed_demo_dir(workdir)
 
@@ -266,9 +268,19 @@ class LocalSandboxExecutor:
         logger.info("local_sandbox_exec", sandbox_id=sandbox_id, command=command)
         t0 = time.monotonic()
 
-        use_docker = self._check_docker() and os.environ.get("USE_DOCKER_SANDBOX", "false").lower() == "true"
+        try:
+            mode = choose_execution_mode(self._check_docker())
+        except RuntimeError as error:
+            return SandboxResult(
+                sandbox_id=sandbox_id,
+                exit_code=-1,
+                stdout="",
+                stderr=str(error),
+                duration_seconds=0.0,
+                timed_out=False,
+            )
 
-        if use_docker:
+        if mode == "docker":
             cmd_args = [
                 "docker", "run", "--rm",
                 "-v", f"{workdir}:/workspace:z",

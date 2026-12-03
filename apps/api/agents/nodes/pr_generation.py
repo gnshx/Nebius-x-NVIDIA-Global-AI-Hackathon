@@ -26,6 +26,7 @@ import structlog
 
 from agents.nodes.base import node_context, update_run_status
 from agents.state import RepoMedicState
+from agents.dispatch_policy import require_verified_dispatch
 from db.database import AsyncSessionLocal
 from models.orm import AgentRun, PullRequest
 from models.enums import StepType
@@ -120,6 +121,7 @@ def _build_pr_body(
 
 async def run(state: RepoMedicState) -> dict:
     """Create a GitHub PR for the validated patch."""
+    require_verified_dispatch(state)
     current_patch = state.get("current_patch") or {}
     test_result = state.get("test_result") or {}
     patch_review = state.get("patch_review") or {}
@@ -152,24 +154,10 @@ async def run(state: RepoMedicState) -> dict:
         {"branch": branch_name, "issue_number": issue_number},
     ):
         # 1. Get HEAD SHA of default branch
-        head_sha = "main"
-        try:
-            head_sha = await github_client.get_default_branch_sha(installation_id, full_name)
-        except Exception as sha_err:
-            logger.warning("github_sha_fetch_failed", error=str(sha_err))
+        head_sha = await github_client.get_default_branch_sha(installation_id, full_name)
 
-        # 2. Create the fix branch (idempotent: ignore if already exists)
-        try:
-            await github_client.create_branch(
-                installation_id, full_name, branch_name, head_sha
-            )
-        except Exception as branch_exc:
-            logger.warning(
-                "pr_branch_create_skipped",
-                run_id=run_id,
-                branch=branch_name,
-                error=str(branch_exc),
-            )
+        # Branch creation failure must stop dispatch; a stale branch is not proof of this run.
+        await github_client.create_branch(installation_id, full_name, branch_name, head_sha)
 
         # 3. Push each changed file
         for file_change in current_patch.get("files", []):
@@ -184,30 +172,28 @@ async def run(state: RepoMedicState) -> dict:
             current_sha: str | None = None
             current_content = ""
             if operation != "create":
-                try:
-                    current_content = await github_client.get_file_content(
-                        installation_id, full_name, path, branch_name
-                    )
-                    # Get blob sha for the update
-                    import httpx
-                    from services.github.client import BASE_URL, GITHUB_API_VERSION
-                    from services.github.app import github_app
+                current_content = await github_client.get_file_content(
+                    installation_id, full_name, path, branch_name
+                )
+                import httpx
+                from services.github.client import BASE_URL, GITHUB_API_VERSION
+                from services.github.app import github_app
 
-                    token = await github_app.get_installation_token(installation_id)
-                    async with httpx.AsyncClient() as client:
-                        meta_resp = await client.get(
-                            f"{BASE_URL}/repos/{full_name}/contents/{path}",
-                            params={"ref": branch_name},
-                            headers={
-                                "Authorization": f"Bearer {token}",
-                                "Accept": "application/vnd.github+json",
-                                "X-GitHub-Api-Version": GITHUB_API_VERSION,
-                            },
-                        )
-                    if not meta_resp.is_error:
-                        current_sha = meta_resp.json().get("sha")
-                except Exception:
-                    pass  # New file or not yet on branch
+                token = await github_app.get_installation_token(installation_id)
+                async with httpx.AsyncClient() as client:
+                    meta_resp = await client.get(
+                        f"{BASE_URL}/repos/{full_name}/contents/{path}",
+                        params={"ref": branch_name},
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Accept": "application/vnd.github+json",
+                            "X-GitHub-Api-Version": GITHUB_API_VERSION,
+                        },
+                    )
+                meta_resp.raise_for_status()
+                current_sha = meta_resp.json().get("sha")
+                if not current_sha:
+                    raise RuntimeError(f"GitHub did not return the current SHA for {path}")
 
             # Apply the unified diff to produce new content
             new_content = _apply_diff(current_content, patch_text)
@@ -233,7 +219,7 @@ async def run(state: RepoMedicState) -> dict:
                 )
                 logger.info("pr_file_pushed", run_id=run_id, path=path, operation=operation)
             except Exception as push_err:
-                logger.warning("github_file_push_skipped", path=path, error=str(push_err))
+                raise RuntimeError(f"PR dispatch stopped: failed to push {path}") from push_err
 
         # 4. Build PR body
         pr_body = _build_pr_body(
@@ -246,7 +232,7 @@ async def run(state: RepoMedicState) -> dict:
             iteration=iteration,
         )
 
-        # 5. Create the pull request (with offline / mock fallback)
+        # 5. Create the pull request; never synthesize a success URL on API failure.
         try:
             pr_data = await github_client.create_pull_request(
                 installation_id=installation_id,
@@ -276,9 +262,7 @@ async def run(state: RepoMedicState) -> dict:
             except Exception as comment_err:
                 logger.warning("pr_comment_post_failed", error=str(comment_err))
         except Exception as pr_err:
-            logger.warning("github_pr_api_failed_using_simulated_pr", error=str(pr_err))
-            pr_number = issue_number + 1 if issue_number else 42
-            pr_url = f"https://github.com/{full_name}/pull/{pr_number}"
+            raise RuntimeError("GitHub did not confirm pull request creation") from pr_err
 
         # 7. Persist PullRequest + update AgentRun in DB (resilient to offline DB)
         try:
