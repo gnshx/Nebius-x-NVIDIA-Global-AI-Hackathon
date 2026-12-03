@@ -4,6 +4,8 @@
 
 # 🩺 RepoMedic
 
+**Portfolio audit:** [Verified dispatch and sandbox-snapshot hardening](docs/JTP_EVALUATION.md). The new branch has four targeted local tests; a held-out multi-repository benchmark and full API suite were not rerun. Test-gated PR creation reduces risk but cannot guarantee zero hallucinations.
+
 ### Autonomous Closed-Loop Program Repair Agent
 **Zero-hallucination, test-verified software repair powered by NVIDIA Nemotron 30B MoE via NVIDIA NIM & hermetic container sandboxes.**
 
